@@ -1,0 +1,378 @@
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlparse
+import json
+import os
+import re
+import sqlite3
+import threading
+import webbrowser
+from getpass import getpass
+from decimal import Decimal
+
+ROOT = Path(__file__).parent
+DB_PATH = ROOT / "tournament_manager.db"
+PORT = 8000
+SPORTS = ["Football", "Cricket", "Baseball", "Rugby", "Badminton"]
+DB_DRIVER = os.environ.get("TOURNAMENT_DB_DRIVER", "mysql").lower()
+MYSQL = None
+MYSQL_CONFIG = None
+DATABASE_NAME = os.environ.get("TOURNAMENT_DB_NAME", "matchday_tournament_manager")
+
+
+class MySQLAdapter:
+    """Small DB-API adapter so the app can keep using the same parameterized queries."""
+    def __init__(self, raw):
+        self.raw = raw
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            if exc_type:
+                self.raw.rollback()
+            else:
+                self.raw.commit()
+        finally:
+            self.raw.close()
+
+    def execute(self, query, params=()):
+        cursor = self.raw.cursor()
+        cursor.execute(query.replace("?", "%s"), params)
+        return cursor
+
+
+def configure_mysql():
+    global MYSQL, MYSQL_CONFIG
+    import mysql.connector
+    MYSQL = mysql.connector
+    username = os.environ.get("TOURNAMENT_DB_USER")
+    if not username:
+        username = input("MySQL username [root]: ").strip() or "root"
+    password = os.environ.get("TOURNAMENT_DB_PASSWORD")
+    if password is None:
+        password = getpass("MySQL password (press Enter if you use a blank password): ")
+    MYSQL_CONFIG = {
+        "host": os.environ.get("TOURNAMENT_DB_HOST", "127.0.0.1"),
+        "port": int(os.environ.get("TOURNAMENT_DB_PORT", "3306")),
+        "user": username,
+        "password": password,
+    }
+    if not re.fullmatch(r"[A-Za-z0-9_]+", DATABASE_NAME):
+        raise ValueError("TOURNAMENT_DB_NAME may contain only letters, numbers, and underscores.")
+    server = MYSQL.connect(**MYSQL_CONFIG)
+    try:
+        cursor = server.cursor()
+        cursor.execute(f"CREATE DATABASE IF NOT EXISTS `{DATABASE_NAME}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci")
+        server.commit()
+    finally:
+        server.close()
+
+
+def connect():
+    if DB_DRIVER == "mysql":
+        return MySQLAdapter(MYSQL.connect(**MYSQL_CONFIG, database=DATABASE_NAME))
+    db = sqlite3.connect(DB_PATH)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA foreign_keys = ON")
+    return db
+
+
+def initialize():
+    if DB_DRIVER == "mysql":
+        statements = [
+            """CREATE TABLE IF NOT EXISTS tournaments (
+                id INT NOT NULL AUTO_INCREMENT PRIMARY KEY, name VARCHAR(191) NOT NULL,
+                sport VARCHAR(32) NOT NULL, season VARCHAR(32) NOT NULL DEFAULT '',
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP) ENGINE=InnoDB""",
+            """CREATE TABLE IF NOT EXISTS teams (
+                id INT NOT NULL AUTO_INCREMENT PRIMARY KEY, tournament_id INT NOT NULL,
+                name VARCHAR(191) NOT NULL, short_name VARCHAR(20) NOT NULL DEFAULT '',
+                home_city VARCHAR(191) NOT NULL DEFAULT '', founded VARCHAR(32) NOT NULL DEFAULT '',
+                UNIQUE KEY uq_team_name (tournament_id,name),
+                CONSTRAINT fk_team_tournament FOREIGN KEY (tournament_id) REFERENCES tournaments(id) ON DELETE CASCADE) ENGINE=InnoDB""",
+            """CREATE TABLE IF NOT EXISTS players (
+                id INT NOT NULL AUTO_INCREMENT PRIMARY KEY, team_id INT NOT NULL,
+                name VARCHAR(191) NOT NULL, jersey VARCHAR(32) NOT NULL DEFAULT '', position VARCHAR(100) NOT NULL DEFAULT '',
+                UNIQUE KEY uq_player_name (team_id,name),
+                CONSTRAINT fk_player_team FOREIGN KEY (team_id) REFERENCES teams(id) ON DELETE CASCADE) ENGINE=InnoDB""",
+            """CREATE TABLE IF NOT EXISTS matches (
+                id INT NOT NULL AUTO_INCREMENT PRIMARY KEY, tournament_id INT NOT NULL,
+                home_team_id INT NOT NULL, away_team_id INT NOT NULL, match_date VARCHAR(32) NOT NULL DEFAULT '',
+                venue VARCHAR(191) NOT NULL DEFAULT '', status VARCHAR(20) NOT NULL DEFAULT 'Upcoming',
+                home_score INT NULL, away_score INT NULL, home_overs DECIMAL(6,2) NULL, away_overs DECIMAL(6,2) NULL,
+                notes VARCHAR(1000) NOT NULL DEFAULT '',
+                CONSTRAINT fk_match_tournament FOREIGN KEY (tournament_id) REFERENCES tournaments(id) ON DELETE CASCADE,
+                CONSTRAINT fk_match_home FOREIGN KEY (home_team_id) REFERENCES teams(id) ON DELETE CASCADE,
+                CONSTRAINT fk_match_away FOREIGN KEY (away_team_id) REFERENCES teams(id) ON DELETE CASCADE) ENGINE=InnoDB""",
+            """CREATE TABLE IF NOT EXISTS match_stats (
+                id INT NOT NULL AUTO_INCREMENT PRIMARY KEY, match_id INT NOT NULL,
+                label VARCHAR(191) NOT NULL, home_value VARCHAR(255) NOT NULL DEFAULT '', away_value VARCHAR(255) NOT NULL DEFAULT '',
+                CONSTRAINT fk_stats_match FOREIGN KEY (match_id) REFERENCES matches(id) ON DELETE CASCADE) ENGINE=InnoDB""",
+        ]
+        with connect() as db:
+            for statement in statements:
+                db.execute(statement)
+            if db.execute("SELECT COUNT(*) FROM tournaments").fetchone()[0] == 0:
+                if DB_PATH.exists():
+                    migrate_sqlite_database(db)
+                seed_database(db)
+    else:
+        with connect() as db:
+            db.executescript("""
+        CREATE TABLE IF NOT EXISTS tournaments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            sport TEXT NOT NULL,
+            season TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS teams (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            tournament_id INTEGER NOT NULL REFERENCES tournaments(id) ON DELETE CASCADE,
+            name TEXT NOT NULL,
+            short_name TEXT NOT NULL DEFAULT '',
+            home_city TEXT NOT NULL DEFAULT '',
+            founded TEXT NOT NULL DEFAULT '',
+            UNIQUE(tournament_id, name)
+        );
+        CREATE TABLE IF NOT EXISTS players (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+            name TEXT NOT NULL,
+            jersey TEXT NOT NULL DEFAULT '',
+            position TEXT NOT NULL DEFAULT '',
+            UNIQUE(team_id, name)
+        );
+        CREATE TABLE IF NOT EXISTS matches (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            tournament_id INTEGER NOT NULL REFERENCES tournaments(id) ON DELETE CASCADE,
+            home_team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+            away_team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+            match_date TEXT NOT NULL DEFAULT '',
+            venue TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'Upcoming',
+            home_score INTEGER,
+            away_score INTEGER,
+            home_overs REAL,
+            away_overs REAL,
+            notes TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS match_stats (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            match_id INTEGER NOT NULL REFERENCES matches(id) ON DELETE CASCADE,
+            label TEXT NOT NULL,
+            home_value TEXT NOT NULL DEFAULT '',
+            away_value TEXT NOT NULL DEFAULT ''
+        );
+        """)
+            seed_database(db)
+
+
+def seed_database(db):
+    if db.execute("SELECT COUNT(*) FROM tournaments").fetchone()[0] != 0:
+        return
+    cur = db.execute("INSERT INTO tournaments(name,sport,season) VALUES(?,?,?)",
+                     ("Premier League", "Cricket", "2026"))
+    tid = cur.lastrowid
+    clubs = [("Azure Strikers", "AZS", "Mumbai", "2018"),
+             ("Black Hawks", "BLH", "Delhi", "2016"),
+             ("Royal Comets", "RCO", "Pune", "2020"),
+             ("Coastal Kings", "CSK", "Chennai", "2014")]
+    ids = []
+    for name, short, city, year in clubs:
+        ids.append(db.execute("INSERT INTO teams(tournament_id,name,short_name,home_city,founded) VALUES(?,?,?,?,?)",
+                              (tid, name, short, city, year)).lastrowid)
+    rosters = [[("Arjun Mehta", "18", "Batter"), ("Dev Rao", "7", "All-rounder")],
+               [("Kabir Shah", "11", "Bowler"), ("Neil Das", "5", "Wicketkeeper")],
+               [("Ishaan Roy", "23", "Batter"), ("Rohan Sen", "9", "Bowler")],
+               [("Ayaan Gill", "4", "All-rounder"), ("Milan Paul", "16", "Batter")]]
+    for team_id, roster in zip(ids, rosters):
+        for person in roster:
+            db.execute("INSERT INTO players(team_id,name,jersey,position) VALUES(?,?,?,?)", (team_id, *person))
+    db.execute("INSERT INTO matches(tournament_id,home_team_id,away_team_id,match_date,venue,status) VALUES(?,?,?,?,?,'Upcoming')",
+               (tid, ids[0], ids[1], "2026-12-18T18:30", "Harbor Ground"))
+    db.execute("INSERT INTO matches(tournament_id,home_team_id,away_team_id,match_date,venue,status,home_score,away_score,home_overs,away_overs) VALUES(?,?,?,?,?,'Completed',?,?,?,?)",
+               (tid, ids[2], ids[3], "2026-12-08T16:00", "City Arena", 168, 154, 20, 20))
+
+
+def migrate_sqlite_database(mysql_db):
+    """Copy existing local app records to MySQL once, preserving IDs and relationships."""
+    with sqlite3.connect(DB_PATH) as old_db:
+        old_db.row_factory = sqlite3.Row
+        for table, columns in [
+            ("tournaments", "id,name,sport,season,created_at"),
+            ("teams", "id,tournament_id,name,short_name,home_city,founded"),
+            ("players", "id,team_id,name,jersey,position"),
+            ("matches", "id,tournament_id,home_team_id,away_team_id,match_date,venue,status,home_score,away_score,home_overs,away_overs,notes"),
+            ("match_stats", "id,match_id,label,home_value,away_value"),
+        ]:
+            records = old_db.execute(f"SELECT {columns} FROM {table} ORDER BY id").fetchall()
+            marks = ",".join("?" for _ in columns.split(","))
+            insert = f"INSERT INTO {table} ({columns}) VALUES ({marks})"
+            for record in records:
+                mysql_db.execute(insert, tuple(record))
+
+
+def rows(db, query, params=()):
+    cursor = db.execute(query, params)
+    if DB_DRIVER == "mysql":
+        names = [item[0] for item in cursor.description]
+        result = [dict(zip(names, row)) for row in cursor.fetchall()]
+        for record in result:
+            for key in ("home_overs", "away_overs"):
+                if isinstance(record.get(key), Decimal):
+                    record[key] = float(record[key])
+        return result
+    return [dict(r) for r in cursor.fetchall()]
+
+
+def state():
+    with connect() as db:
+        tournaments = rows(db, "SELECT * FROM tournaments ORDER BY id")
+        teams = rows(db, "SELECT t.*, (SELECT COUNT(*) FROM players p WHERE p.team_id=t.id) player_count FROM teams t ORDER BY t.name")
+        players = rows(db, "SELECT p.*, t.name team_name,t.tournament_id FROM players p JOIN teams t ON t.id=p.team_id ORDER BY t.name,p.name")
+        matches = rows(db, """SELECT m.*, h.name home_name,h.short_name home_short,a.name away_name,a.short_name away_short,t.sport
+                           FROM matches m JOIN teams h ON h.id=m.home_team_id JOIN teams a ON a.id=m.away_team_id
+                           JOIN tournaments t ON t.id=m.tournament_id ORDER BY CASE WHEN m.status='Upcoming' THEN 0 ELSE 1 END,m.match_date DESC""")
+        match_stats = rows(db, "SELECT * FROM match_stats ORDER BY id")
+        standings = {}
+        for tournament in tournaments:
+            ts = [team for team in teams if team["tournament_id"] == tournament["id"]]
+            table = {team["id"]: {"team_id": team["id"], "name": team["name"], "short_name": team["short_name"],
+                                  "P": 0, "W": 0, "D": 0, "L": 0, "PTS": 0,
+                                  "runs_for": 0, "overs_for": 0.0, "runs_against": 0, "overs_against": 0.0}
+                     for team in ts}
+            for m in matches:
+                if m["tournament_id"] != tournament["id"] or m["status"] != "Completed" or m["home_score"] is None or m["away_score"] is None:
+                    continue
+                h, a = table.get(m["home_team_id"]), table.get(m["away_team_id"])
+                if not h or not a: continue
+                h["P"] += 1; a["P"] += 1
+                if m["sport"] == "Cricket":
+                    h["runs_for"] += m["home_score"]; a["runs_for"] += m["away_score"]
+                    h["runs_against"] += m["away_score"]; a["runs_against"] += m["home_score"]
+                    h["overs_for"] += m["home_overs"] or 0; a["overs_for"] += m["away_overs"] or 0
+                    h["overs_against"] += m["away_overs"] or 0; a["overs_against"] += m["home_overs"] or 0
+                if m["home_score"] > m["away_score"]:
+                    h["W"] += 1; a["L"] += 1; h["PTS"] += 2 if m["sport"] == "Cricket" else 3
+                elif m["away_score"] > m["home_score"]:
+                    a["W"] += 1; h["L"] += 1; a["PTS"] += 2 if m["sport"] == "Cricket" else 3
+                else:
+                    h["D"] += 1; a["D"] += 1; h["PTS"] += 1; a["PTS"] += 1
+            for item in table.values():
+                item["NRR"] = round((item["runs_for"] / item["overs_for"] - item["runs_against"] / item["overs_against"]), 3) if item["overs_for"] and item["overs_against"] else 0.0
+            standings[tournament["id"]] = sorted(table.values(), key=lambda x: (-x["PTS"], -x["W"], -x["NRR"], x["name"]))
+        return {"sports": SPORTS, "tournaments": tournaments, "teams": teams, "players": players,
+                "matches": matches, "match_stats": match_stats, "standings": standings}
+
+
+class Handler(BaseHTTPRequestHandler):
+    def send_json(self, data, status=200):
+        payload = json.dumps(data, default=str).encode()
+        self.send_response(status); self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(payload))); self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers(); self.wfile.write(payload)
+
+    def body(self):
+        size = int(self.headers.get("Content-Length", "0"))
+        return json.loads(self.rfile.read(size) or b"{}")
+
+    def do_OPTIONS(self):
+        self.send_response(204); self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET,POST,PATCH,DELETE,OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type"); self.end_headers()
+
+    def do_GET(self):
+        path = urlparse(self.path).path
+        if path == "/api/state":
+            try:
+                return self.send_json(state())
+            except Exception as exc:
+                print("Database read error:", exc)
+                return self.send_json({"error": f"Could not read the database: {exc}"}, 500)
+        if path == "/" or path == "/index.html":
+            return self.serve(ROOT / "index.html", "text/html; charset=utf-8")
+        if path in ("/styles.css", "/app.js"):
+            return self.serve(ROOT / path[1:], "text/css; charset=utf-8" if path.endswith("css") else "text/javascript; charset=utf-8")
+        self.send_error(404)
+
+    def serve(self, file, content_type):
+        data = file.read_bytes(); self.send_response(200); self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
+
+    def do_POST(self):
+        data = self.body(); path = urlparse(self.path).path
+        try:
+            with connect() as db:
+                if path == "/api/tournaments":
+                    if data.get("sport") not in SPORTS: return self.send_json({"error":"Choose a supported sport."},400)
+                    cur = db.execute("INSERT INTO tournaments(name,sport,season) VALUES(?,?,?)", (data["name"].strip(), data["sport"], data.get("season","")))
+                elif path == "/api/teams":
+                    cur = db.execute("INSERT INTO teams(tournament_id,name,short_name,home_city,founded) VALUES(?,?,?,?,?)", (data["tournament_id"], data["name"].strip(), data.get("short_name",""), data.get("home_city",""), data.get("founded","")))
+                elif path == "/api/players":
+                    cur = db.execute("INSERT INTO players(team_id,name,jersey,position) VALUES(?,?,?,?)", (data["team_id"], data["name"].strip(), data.get("jersey",""), data.get("position","")))
+                elif path == "/api/matches":
+                    cur = db.execute("INSERT INTO matches(tournament_id,home_team_id,away_team_id,match_date,venue) VALUES(?,?,?,?,?)", (data["tournament_id"], data["home_team_id"], data["away_team_id"], data.get("match_date",""), data.get("venue","")))
+                else: return self.send_json({"error":"Unknown endpoint."},404)
+                return self.send_json({"id":cur.lastrowid},201)
+        except (sqlite3.IntegrityError, KeyError, ValueError):
+            return self.send_json({"error":"Check the details. Required names must be unique within a tournament or team."},400)
+        except Exception as exc:
+            print("Database request error:", exc)
+            if exc.__class__.__name__ == "IntegrityError":
+                return self.send_json({"error":"That name already exists, or one of the selected records is unavailable."},400)
+            return self.send_json({"error":"The database could not save this change. Check the server window."},500)
+
+    def do_PATCH(self):
+        path = urlparse(self.path).path
+        if not path.startswith("/api/matches/"): return self.send_json({"error":"Unknown endpoint."},404)
+        match_id = path.rsplit("/",1)[-1]; data = self.body()
+        try:
+            with connect() as db:
+                db.execute("UPDATE matches SET status='Completed',home_score=?,away_score=?,home_overs=?,away_overs=?,notes=? WHERE id=?",
+                           (int(data["home_score"]), int(data["away_score"]), float(data.get("home_overs") or 0) or None,
+                            float(data.get("away_overs") or 0) or None, data.get("notes",""), match_id))
+                db.execute("DELETE FROM match_stats WHERE match_id=?", (match_id,))
+                for stat in data.get("stats", []):
+                    db.execute("INSERT INTO match_stats(match_id,label,home_value,away_value) VALUES(?,?,?,?)", (match_id, stat["label"], stat.get("home_value",""), stat.get("away_value","")))
+            return self.send_json({"ok":True})
+        except (KeyError, ValueError): return self.send_json({"error":"Enter both scores as numbers."},400)
+
+    def do_DELETE(self):
+        path = urlparse(self.path).path
+        parts = path.strip("/").split("/")
+        if len(parts) != 3 or parts[0] != "api" or parts[1] not in ("teams", "players"):
+            return self.send_json({"error":"Unknown endpoint."},404)
+        table = parts[1]
+        try:
+            record_id = int(parts[2])
+            with connect() as db:
+                cursor = db.execute(f"DELETE FROM {table} WHERE id=?", (record_id,))
+                if cursor.rowcount == 0:
+                    return self.send_json({"error":"That record was not found."},404)
+            return self.send_json({"ok":True})
+        except (ValueError, sqlite3.IntegrityError):
+            return self.send_json({"error":"Could not delete that record."},400)
+        except Exception as exc:
+            print("Database delete error:", exc)
+            return self.send_json({"error":"The database could not delete this record. Check the server window."},500)
+
+    def log_message(self, fmt, *args):
+        print("%s - %s" % (self.address_string(), fmt % args))
+
+
+if __name__ == "__main__":
+    try:
+        if DB_DRIVER == "mysql":
+            configure_mysql()
+        initialize()
+    except Exception as exc:
+        print(f"Could not prepare the {DB_DRIVER} database: {exc}")
+        print("For MySQL, make sure the MySQL80 service is running and the username/password are correct.")
+        raise SystemExit(1)
+    print(f"Tournament Manager is running at http://localhost:{PORT}")
+    server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    threading.Timer(1.2, lambda: webbrowser.open(f"http://localhost:{PORT}")).start()
+    server.serve_forever()
